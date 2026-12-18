@@ -55,6 +55,8 @@
 #include "py/objlist.h"
 #include "py/objtuple.h"
 #include "py/objtype.h"
+#include "py/bc0.h"
+#include "py/builtin.h"
 #include <stdio.h>
 
 #include "shared/mpdebug/mpdebug.h"
@@ -527,21 +529,251 @@ int mp_debug_eval(const mp_code_state_t *cs, const char *expr, uint32_t expr_len
 }
 
 /*
- * Halt at the raise point of an exception nothing is going to catch.
+ * Halting at an exception the program does not handle.
  *
- * Called from the VM before any unwinding, so the whole frame chain is still
- * live and the host can walk it. That is the difference between "your program
- * crashed" and "your program crashed HERE, and these were the frames".
+ * The hook runs in the VM before any unwinding, so the whole frame chain is
+ * still live and the host can walk it. That is the difference between "your
+ * program crashed" and "your program crashed HERE, and these were the frames".
+ * The VM calls it again in every frame the exception unwinds through.
  *
- * Distinguishing caught from uncaught: a frame with exc_sp_idx == 0 has no
- * active exception handler. If no frame in the chain has one, nothing can
- * catch this. The test is deliberately conservative -- an active try block
- * whose except clause does not actually match will suppress the halt -- because
- * stopping on exceptions the program handles itself would make the debugger
- * unusable on any code that uses try/except for control flow.
+ * Whether anything will catch it is decided the way the VM itself will: each
+ * frame's active try blocks (py/vm.c keeps exc_sp_idx current for this) are
+ * read newest first, with/finally blocks and blocks whose except body is
+ * already running are skipped, and the except clauses of the rest are tested
+ * against the exception's type. Halting on exceptions the program handles
+ * would make the debugger unusable on code that uses try/except as control
+ * flow; missing a crash loses the one moment the user needed. So the test is
+ * exact where the clause is a plain name, attribute or tuple of them, and an
+ * unrecognised clause counts as catching.
  */
-void mp_debug_exception(const mp_code_state_t *cs, void *exc) {
-    if (cs == NULL || exc == NULL) {
+
+// Frames at and below this one were interrupted by a callback that a C caller
+// runs inside its own catch (mp_call_function_1_protected, hard IRQs): none of
+// their handlers can see what the callback raises.
+static const void *mp_debug_cb_boundary;
+
+const void *mp_debug_callback_enter(void) {
+    const void *saved = mp_debug_cb_boundary;
+    mp_debug_cb_boundary = MP_STATE_THREAD(current_code_state);
+    return saved;
+}
+
+void mp_debug_callback_exit(const void *saved) {
+    mp_debug_cb_boundary = saved;
+}
+
+// The exception the last exception halt was for, so it halts once and not
+// again in every frame it unwinds through. After the hook the VM appends the
+// halting frame to the traceback, so the same object with a longer traceback
+// is the same raise still unwinding. A bare "raise" or a finally re-raising
+// appends nothing in the halting frame; then an equal length in another frame
+// is the same raise too. A GC root, so the object cannot be freed and its
+// address reused by a new exception while it is remembered here.
+MP_REGISTER_ROOT_POINTER(mp_obj_t mpdebug_halted_exc);
+static size_t mp_debug_halted_tb_len;
+static const mp_code_state_t *mp_debug_halted_cs;
+static bool mp_debug_halted_appends;
+
+void mp_debug_exception_reset(void) {
+    MP_STATE_VM(mpdebug_halted_exc) = MP_OBJ_NULL;
+    mp_debug_halted_tb_len = 0;
+    mp_debug_halted_cs = NULL;
+    mp_debug_cb_boundary = NULL;
+}
+
+// True for code compiled or loaded at run time (the user's program and any
+// library copied to the board): its bytecode lives on the GC heap. Code frozen
+// into the firmware lives in flash.
+static bool mp_debug_is_user_code(const mp_code_state_t *f) {
+    if (f->fun_bc == NULL) {
+        return false;
+    }
+    const byte *p = f->fun_bc->bytecode;
+    for (const mp_state_mem_area_t *area = &MP_STATE_MEM(area); area != NULL;
+         #if MICROPY_GC_SPLIT_HEAP
+         area = area->next
+         #else
+         area = NULL
+         #endif
+         ) {
+        if (p >= area->gc_pool_start && p < area->gc_pool_end) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static qstr mp_debug_decode_qstr(const mp_code_state_t *f, const byte **ip) {
+    mp_uint_t idx = mp_decode_uint(ip);
+    #if MICROPY_EMIT_BYTECODE_USES_QSTR_TABLE
+    return f->fun_bc->context->constants.qstr_table[idx];
+    #else
+    (void)f;
+    return idx;
+    #endif
+}
+
+// Resolve a name the way LOAD_GLOBAL does, by dictionary lookup only.
+static mp_obj_t mp_debug_lookup_global(const mp_code_state_t *f, qstr q) {
+    mp_map_elem_t *e = mp_map_lookup(&f->fun_bc->context->module.globals->map,
+        MP_OBJ_NEW_QSTR(q), MP_MAP_LOOKUP);
+    #if MICROPY_CAN_OVERRIDE_BUILTINS
+    if (e == NULL && MP_STATE_VM(mp_module_builtins_override_dict) != NULL) {
+        e = mp_map_lookup(&MP_STATE_VM(mp_module_builtins_override_dict)->map,
+            MP_OBJ_NEW_QSTR(q), MP_MAP_LOOKUP);
+    }
+    #endif
+    if (e == NULL) {
+        e = mp_map_lookup((mp_map_t *)&mp_module_builtins_globals.map,
+            MP_OBJ_NEW_QSTR(q), MP_MAP_LOOKUP);
+    }
+    return e != NULL ? e->value : MP_OBJ_NULL;
+}
+
+// "module.Name" or "Class.Name": only where the attribute sits in a dictionary
+// we can read without running __getattr__ or a descriptor.
+static mp_obj_t mp_debug_lookup_attr(mp_obj_t base, qstr q) {
+    mp_map_t *map = NULL;
+    if (mp_obj_is_type(base, &mp_type_module)) {
+        map = &mp_obj_module_get_globals(base)->map;
+    } else if (mp_obj_is_type(base, &mp_type_type)) {
+        const mp_obj_type_t *t = MP_OBJ_TO_PTR(base);
+        if (MP_OBJ_TYPE_HAS_SLOT(t, locals_dict)) {
+            map = &MP_OBJ_TYPE_GET_SLOT(t, locals_dict)->map;
+        }
+    }
+    if (map == NULL) {
+        return MP_OBJ_NULL;
+    }
+    mp_map_elem_t *e = mp_map_lookup(map, MP_OBJ_NEW_QSTR(q), MP_MAP_LOOKUP);
+    return e != NULL ? e->value : MP_OBJ_NULL;
+}
+
+// 1 if exc_type matches the clause's value, 0 if not, -1 if the value is not
+// something an except clause can test (the VM would raise TypeError there).
+static int mp_debug_clause_matches(mp_obj_t exc_type, mp_obj_t test, bool allow_tuple) {
+    if (allow_tuple && mp_obj_is_type(test, &mp_type_tuple)) {
+        size_t len;
+        mp_obj_t *items;
+        mp_obj_tuple_get(test, &len, &items);
+        for (size_t i = 0; i < len; i++) {
+            int r = mp_debug_clause_matches(exc_type, items[i], false);
+            if (r != 0) {
+                return r;
+            }
+        }
+        return 0;
+    }
+    if (!mp_obj_is_type(test, &mp_type_type)) {
+        return -1;
+    }
+    return mp_obj_is_subclass_fast(exc_type, test) ? 1 : 0;
+}
+
+#define MP_DEBUG_CLAUSE_MAX_NAMES (8)
+
+// Would the except clauses starting at handler catch an exception of exc_type?
+// Reads the test the compiler emits for each clause (DUP_TOP, the names,
+// EXCEPTION_MATCH, POP_JUMP_IF_FALSE to the next clause, END_FINALLY after the
+// last) and resolves the names by dictionary lookup: no Python code runs here,
+// so this cannot re-enter the VM. Anything not recognised counts as catching.
+static bool mp_debug_handler_catches(const mp_code_state_t *f, const byte *ip, mp_obj_t exc_type) {
+    const mp_obj_t *fastn = &f->state[f->n_state - 1];
+    for (;;) {
+        if (*ip == MP_BC_END_FINALLY) {
+            return false;                   // no clause matched: re-raised
+        }
+        if (*ip != MP_BC_DUP_TOP) {
+            return true;                    // bare "except:"
+        }
+        ip++;
+
+        mp_obj_t vals[MP_DEBUG_CLAUSE_MAX_NAMES];
+        size_t n = 0;
+        bool tuple = false;
+        for (;;) {
+            byte op = *ip++;
+            mp_obj_t v;
+            if (op == MP_BC_BINARY_OP_MULTI + MP_BINARY_OP_EXCEPTION_MATCH) {
+                break;
+            } else if (op == MP_BC_LOAD_NAME || op == MP_BC_LOAD_GLOBAL) {
+                v = mp_debug_lookup_global(f, mp_debug_decode_qstr(f, &ip));
+            } else if (op == MP_BC_LOAD_ATTR) {
+                if (n == 0 || tuple) {
+                    return true;
+                }
+                v = mp_debug_lookup_attr(vals[--n], mp_debug_decode_qstr(f, &ip));
+            } else if (op >= MP_BC_LOAD_FAST_MULTI && op < MP_BC_LOAD_FAST_MULTI + 16) {
+                v = fastn[-(mp_int_t)(op - MP_BC_LOAD_FAST_MULTI)];
+            } else if (op == MP_BC_LOAD_FAST_N) {
+                mp_uint_t local = mp_decode_uint(&ip);
+                if (local >= f->n_state) {
+                    return true;
+                }
+                v = fastn[-(mp_int_t)local];
+            } else if (op == MP_BC_BUILD_TUPLE) {
+                if (tuple || mp_decode_uint(&ip) != n) {
+                    return true;
+                }
+                tuple = true;
+                continue;
+            } else {
+                return true;                // an expression we do not read
+            }
+            if (v == MP_OBJ_NULL || tuple || n == MP_DEBUG_CLAUSE_MAX_NAMES) {
+                return true;
+            }
+            vals[n++] = v;
+        }
+        if (n == 0 || (!tuple && n != 1)) {
+            return true;
+        }
+        for (size_t i = 0; i < n; i++) {
+            if (mp_debug_clause_matches(exc_type, vals[i], !tuple) != 0) {
+                return true;
+            }
+        }
+
+        // This clause does not match: follow its jump to the next one.
+        if (*ip++ != MP_BC_POP_JUMP_IF_FALSE) {
+            return true;
+        }
+        mp_int_t slab;
+        if (ip[0] & 0x80) {
+            slab = ((ip[0] & 0x7f) | (ip[1] << 7)) - 0x4000;
+            ip += 2;
+        } else {
+            slab = ip[0] - 0x40;
+            ip += 1;
+        }
+        ip += slab;
+    }
+}
+
+// Does an active try block of frame f catch an exception of exc_type?
+static bool mp_debug_frame_catches(const mp_code_state_t *f, mp_obj_t exc_type) {
+    size_t idx = f->exc_sp_idx;
+    if (f->fun_bc == NULL || idx == 0 || idx == MP_CODE_STATE_EXC_SP_IDX_SENTINEL) {
+        return false;
+    }
+    const mp_exc_stack_t *exc_stack = (const mp_exc_stack_t *)(f->state + f->n_state);
+    while (idx-- > 0) {
+        const mp_exc_stack_t *e = &exc_stack[idx];
+        if (MP_TAGPTR_TAG1(e->val_sp)) {
+            continue;                       // with/finally: runs, then re-raises
+        }
+        if (e->handler <= f->ip) {
+            continue;                       // its except body is running; the VM drops it
+        }
+        if (mp_debug_handler_catches(f, e->handler, exc_type)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void mp_debug_exception(const mp_code_state_t *cs, void *exc_in) {
+    if (cs == NULL || exc_in == NULL) {
         return;
     }
     if (mp_debug_in_eval) {
@@ -550,9 +782,48 @@ void mp_debug_exception(const mp_code_state_t *cs, void *exc) {
     if (mp_debug_conditions & MP_DBG_COND_STOPPED) {
         return;                      // already halted; do not recurse
     }
-    for (const mp_code_state_t *f = cs; f != NULL; f = f->prev_state) {
-        if (f->exc_sp_idx > 0) {
-            return;                  // somebody up the chain may handle it
+
+    mp_obj_t exc = MP_OBJ_FROM_PTR(exc_in);
+    mp_obj_t exc_type = MP_OBJ_FROM_PTR(mp_obj_get_type(exc));
+
+    // Control flow, never an error. An iterator ends with StopIteration, which
+    // C code (for loops, list(), next() with a default) catches out of a user
+    // __next__ where no handler is visible; generator.close() delivers
+    // GeneratorExit.
+    if (mp_obj_is_subclass_fast(exc_type, MP_OBJ_FROM_PTR(&mp_type_StopIteration))
+        || mp_obj_is_subclass_fast(exc_type, MP_OBJ_FROM_PTR(&mp_type_GeneratorExit))) {
+        return;
+    }
+
+    // Already halted on this raise in an inner frame: it is only unwinding.
+    size_t tb_len;
+    size_t *tb_values;
+    mp_obj_exception_get_traceback(exc, &tb_len, &tb_values);
+    if (exc == MP_STATE_VM(mpdebug_halted_exc)) {
+        if (tb_len > mp_debug_halted_tb_len
+            || (tb_len == mp_debug_halted_tb_len && !mp_debug_halted_appends
+                && cs != mp_debug_halted_cs)) {
+            return;
+        }
+        MP_STATE_VM(mpdebug_halted_exc) = MP_OBJ_NULL;  // raised afresh
+    }
+
+    // Who catches it? A handler in the user's own code means the program deals
+    // with it. A handler in code frozen into the firmware (asyncio's task loop
+    // catches everything a task raises) does not, when the error came out of
+    // the user's code: halt where the user can see it, not inside a library
+    // file there is no source for. Library-internal raises the library handles
+    // itself, and BaseExceptions it uses for control (asyncio's
+    // CancelledError), are left alone.
+    bool here_is_user = mp_debug_is_user_code(cs);
+    for (const mp_code_state_t *f = cs; f != NULL && (const void *)f != mp_debug_cb_boundary;
+         f = f->prev_state) {
+        if (mp_debug_frame_catches(f, exc_type)) {
+            if (mp_debug_is_user_code(f) || !here_is_user
+                || !mp_obj_is_subclass_fast(exc_type, MP_OBJ_FROM_PTR(&mp_type_Exception))) {
+                return;
+            }
+            break;
         }
     }
 
@@ -568,7 +839,7 @@ void mp_debug_exception(const mp_code_state_t *cs, void *exc) {
     // Send the exception text through the normal output path so it appears in
     // the Debug Console; the stopped event itself carries no message field.
     mp_debug_valbuf_t val;
-    mp_debug_format(MP_OBJ_FROM_PTR(exc), &val);
+    mp_debug_format(exc, &val);
     mp_debug_stdout("\nUncaught exception: ", 21);
     mp_debug_stdout(val.buf, val.len);
     mp_debug_stdout("\n", 1);
@@ -580,6 +851,11 @@ void mp_debug_exception(const mp_code_state_t *cs, void *exc) {
         mp_debug_park();
         return;
     }
+    MP_STATE_VM(mpdebug_halted_exc) = exc;
+    mp_debug_halted_tb_len = tb_len;
+    mp_debug_halted_cs = cs;
+    // Mirrors the VM's own test for adding this frame to the traceback.
+    mp_debug_halted_appends = *cs->ip != MP_BC_END_FINALLY && *cs->ip != MP_BC_RAISE_LAST;
     mp_debug_set_hit_frame(cs);
     mp_debug_stop(MP_DBG_STOP_EXCEPTION, 0, line, file);
     mp_debug_set_hit_frame(NULL);

@@ -28,24 +28,30 @@
 #include "py/runtime.h"
 
 mp_obj_t mp_call_function_1_protected(mp_obj_t fun, mp_obj_t arg) {
+    MICROPY_DEBUG_CALLBACK_ENTER(dbg_saved);
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         mp_obj_t ret = mp_call_function_1(fun, arg);
         nlr_pop();
+        MICROPY_DEBUG_CALLBACK_EXIT(dbg_saved);
         return ret;
     } else {
+        MICROPY_DEBUG_CALLBACK_EXIT(dbg_saved);
         mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
         return MP_OBJ_NULL;
     }
 }
 
 mp_obj_t mp_call_function_2_protected(mp_obj_t fun, mp_obj_t arg1, mp_obj_t arg2) {
+    MICROPY_DEBUG_CALLBACK_ENTER(dbg_saved);
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
         mp_obj_t ret = mp_call_function_2(fun, arg1, arg2);
         nlr_pop();
+        MICROPY_DEBUG_CALLBACK_EXIT(dbg_saved);
         return ret;
     } else {
+        MICROPY_DEBUG_CALLBACK_EXIT(dbg_saved);
         mp_obj_print_exception(&mp_plat_print, MP_OBJ_FROM_PTR(nlr.ret_val));
         return MP_OBJ_NULL;
     }

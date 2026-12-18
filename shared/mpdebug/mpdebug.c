@@ -649,6 +649,8 @@ void mp_debug_halt_loop(void) {
 // halt at entry when the host asked for it.  A port calls this from whatever
 // hook it has that runs after USB is up and before the first bytecode.
 void mp_debug_before_main_py(void) {
+    // A new run: nothing from the last one is still unwinding.
+    mp_debug_exception_reset();
     mp_debug_conditions |= mp_debug_port_persist_take();
 
     if (mp_debug_conditions & MP_DBG_COND_STOP_ON_START) {

@@ -773,6 +773,18 @@ typedef uint64_t mp_uint_t;
 #define MICROPY_DEBUG_EXC_HOOK(code_state, exc)
 #endif
 
+// Hooks bracketing a C call that runs a Python callback and itself catches and
+// prints anything the callback raises (scheduled callbacks, IRQ handlers).
+// Lets a debug engine know that the frames the callback interrupted cannot
+// catch the callback's exceptions.  ENTER declares a local named by its
+// argument; EXIT, given the same name, must run on every path out.
+#ifndef MICROPY_DEBUG_CALLBACK_ENTER
+#define MICROPY_DEBUG_CALLBACK_ENTER(saved)
+#endif
+#ifndef MICROPY_DEBUG_CALLBACK_EXIT
+#define MICROPY_DEBUG_CALLBACK_EXIT(saved)
+#endif
+
 // Expose the in-tree debug engine to Python code. Diagnostics only: a shipping
 // build has no reason to let user code drive the debugger.
 #ifndef MICROPY_PY_MPDEBUG_MODULE

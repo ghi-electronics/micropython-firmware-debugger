@@ -83,11 +83,14 @@ int mp_irq_dispatch(mp_obj_t handler, mp_obj_t parent, bool ishard) {
             // prevent any memory allocations.
             mp_sched_lock();
             gc_lock();
+            MICROPY_DEBUG_CALLBACK_ENTER(dbg_saved);
             nlr_buf_t nlr;
             if (nlr_push(&nlr) == 0) {
                 mp_call_function_1(handler, parent);
                 nlr_pop();
+                MICROPY_DEBUG_CALLBACK_EXIT(dbg_saved);
             } else {
+                MICROPY_DEBUG_CALLBACK_EXIT(dbg_saved);
                 mp_printf(MICROPY_ERROR_PRINTER, "Uncaught exception in IRQ callback handler\n");
                 mp_obj_print_exception(MICROPY_ERROR_PRINTER, MP_OBJ_FROM_PTR(nlr.ret_val));
                 result = -1;

@@ -90,6 +90,13 @@ void mp_debug_stdout(const char *str, unsigned int len);
 void mp_debug_exception(const struct _mp_code_state_t *cs, void *exc);
 #define MICROPY_DEBUG_EXC_HOOK(cs, exc) do { if (mp_debug_armed) { mp_debug_exception((cs), (exc)); } } while (0)
 
+// A callback run by C code that catches its exceptions itself (scheduled
+// callbacks, IRQ handlers): the frames it interrupted cannot catch them.
+const void *mp_debug_callback_enter(void);
+void mp_debug_callback_exit(const void *saved);
+#define MICROPY_DEBUG_CALLBACK_ENTER(saved) const void *saved = mp_debug_callback_enter()
+#define MICROPY_DEBUG_CALLBACK_EXIT(saved) mp_debug_callback_exit(saved)
+
 #endif // MICROPY_HW_MPDEBUG
 
 #endif // MICROPY_INCLUDED_RP2_MPDEBUG_BOARD_H

@@ -88,6 +88,9 @@ void mp_debug_handles_reset(void);
 const struct _mp_code_state_t *mp_debug_frame_at(uint32_t index);
 void mp_debug_set_hit_frame(const struct _mp_code_state_t *cs);
 void mp_debug_exception(const struct _mp_code_state_t *cs, void *exc);
+void mp_debug_exception_reset(void);
+const void *mp_debug_callback_enter(void);
+void mp_debug_callback_exit(const void *saved);
 int mp_debug_eval(const struct _mp_code_state_t *cs, const char *expr,
     uint32_t expr_len, uint8_t *buf, uint32_t buf_max);
 int mp_debug_set_variable(const struct _mp_code_state_t *cs,

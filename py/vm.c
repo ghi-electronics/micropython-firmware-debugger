@@ -119,16 +119,28 @@
 #define CLEAR_SYS_EXC_INFO()
 #endif
 
+#if MICROPY_PY_SYS_SETTRACE
+// Keep code_state->exc_sp_idx in step with the live exc_sp, so the handler
+// blocks of every frame in the chain can be inspected while an exception is
+// being raised (a debugger deciding whether anything will catch it).  Without
+// this the index is only written when a generator yields.
+#define SYNC_EXC_SP_IDX() code_state->exc_sp_idx = MP_CODE_STATE_EXC_SP_IDX_FROM_PTR(exc_stack, exc_sp)
+#else
+#define SYNC_EXC_SP_IDX()
+#endif
+
 #define PUSH_EXC_BLOCK(with_or_finally) do { \
     DECODE_ULABEL; /* except labels are always forward */ \
     ++exc_sp; \
     exc_sp->handler = ip + ulab; \
     exc_sp->val_sp = MP_TAGPTR_MAKE(sp, ((with_or_finally) << 1)); \
     exc_sp->prev_exc = NULL; \
+    SYNC_EXC_SP_IDX(); \
 } while (0)
 
 #define POP_EXC_BLOCK() \
     exc_sp--; /* pop back to previous exception handler */ \
+    SYNC_EXC_SP_IDX(); \
     CLEAR_SYS_EXC_INFO() /* just clear sys.exc_info(), not compliant, but it shouldn't be used in 1st place */
 
 #define CANCEL_ACTIVE_FINALLY(sp) do { \
